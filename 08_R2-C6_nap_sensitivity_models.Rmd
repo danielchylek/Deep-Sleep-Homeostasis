@@ -1,0 +1,118 @@
+---
+title: "Reviewer 2, comment 6: models without evening-nap nights"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages and data
+```{r, message=FALSE}
+library(nlme)
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+
+data_dir <- "C:/Users/danie/Downloads/SleepData"
+
+merged_data <- read_csv(file.path(data_dir, "R_Analysis", "Final_Models", "checkpoint_r_9_merged.csv"),
+                        col_types = cols(.default = col_double(), `Date of Sleep` = col_date()))
+
+nap_nights <- read_csv(file.path(data_dir, "Analysis", "Evening_Naps", "evening_nap_nights.csv"),
+                       col_types = cols(.default = col_character(), Participant = col_double(),
+                                        `Date of Sleep` = col_date()))
+cat(nrow(nap_nights), "nights with an evening nap\n")
+```
+
+# Version B data: nap nights' first-2-h deep sleep set to missing
+```{r}
+nap_keys <- paste(nap_nights$Participant, nap_nights$`Date of Sleep`)
+is_nap_night <- paste(merged_data$Participant, merged_data$`Date of Sleep`) %in% nap_keys
+
+merged_without_naps <- merged_data %>%
+  mutate(`Deep Sleep in First 2 Hours` = if_else(is_nap_night, NA_real_, `Deep Sleep in First 2 Hours`))
+
+cat(sum(is_nap_night & !is.na(merged_data$`Deep Sleep in First 2 Hours`)),
+    "nap nights had a first-2-h deep sleep value; version B treats them as missing\n")
+```
+
+# Model data and models (same code as the main R file)
+```{r}
+model_data <- function(merged) {
+  sleep_loss_data <- merged %>%
+    group_by(Participant) %>%
+    mutate(
+      AverageTST = rowMeans(select(cur_data(), `Actlumus (No Naps)`, `GW (Total Sleep)`, Preprocessed, Survey), na.rm = TRUE),
+      MedianTST = median(AverageTST, na.rm = TRUE),
+      SleepLoss = MedianTST - AverageTST
+    )
+
+  lmm_data <- sleep_loss_data %>%
+    mutate(
+      NextDeepSleep2h = lead(`Deep Sleep in First 2 Hours`),
+      DeepSleepChangeMins = (NextDeepSleep2h - median(`Deep Sleep in First 2 Hours`, na.rm = TRUE)) * 60
+    ) %>%
+    ungroup() %>%
+    filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins))
+
+  lmm_data_current <- sleep_loss_data %>%
+    mutate(
+      DeepSleepChangeMins_Current = (lead(`Deep Sleep in First 2 Hours`) - `Deep Sleep in First 2 Hours`) * 60
+    ) %>%
+    ungroup() %>%
+    filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins_Current)) %>%
+    group_by(Participant) %>%
+    mutate(Night = as.integer(`Date of Sleep` - min(`Date of Sleep`))) %>%
+    ungroup()
+
+  list(median = lmm_data, current = lmm_data_current)
+}
+
+slope_summary <- function(model, label, version) {
+  if (is.null(model)) return(tibble(Model = label, Version = version, Note = "could not be fitted"))
+  tt <- summary(model)$tTable["SleepLoss", ]
+  ci <- intervals(model, which = "fixed")$fixed["SleepLoss", ]
+  p <- tt[["p-value"]]
+  tibble(Model = label,
+         Version = version,
+         Nights = nobs(model),
+         Participants = length(unique(getGroups(model))),
+         Slope_min_per_h = round(tt[["Value"]], 3),
+         SE = round(tt[["Std.Error"]], 3),
+         CI_95 = paste0(round(ci[["lower"]], 3), " to ", round(ci[["upper"]], 3)),
+         p_exact = formatC(p, digits = 3, format = "g"),
+         p_threshold = case_when(p < 0.001 ~ "p < 0.001", p < 0.01 ~ "p < 0.01", p < 0.05 ~ "p < 0.05",
+                                 TRUE ~ "n.s. (p >= 0.05)"))
+}
+
+fit_models <- function(merged, version) {
+  d <- model_data(merged)
+  model1s <- tryCatch(
+    lme(DeepSleepChangeMins ~ SleepLoss,
+        random = ~ 0 + SleepLoss | Participant,
+        data = d$median,
+        method = "ML"),
+    error = function(e) { cat("Model 1S,", version, ":", e$message, "\n"); NULL })
+  model_ar1 <- tryCatch(
+    lme(DeepSleepChangeMins_Current ~ SleepLoss,
+        random = ~ 0 + SleepLoss | Participant,
+        correlation = corAR1(form = ~ Night | Participant),
+        data = d$current,
+        method = "ML"),
+    error = function(e) { cat("AR(1) Model 3,", version, ":", e$message, "\n"); NULL })
+  bind_rows(slope_summary(model1s, "Model 1S (median approach)", version),
+            slope_summary(model_ar1, "AR(1) Model 3 (current approach)", version))
+}
+```
+
+# A vs B
+```{r}
+nap_sensitivity <- bind_rows(fit_models(merged_data, "A: all nights"),
+                             fit_models(merged_without_naps, "B: evening-nap nights left out")) %>%
+  arrange(Model, Version)
+
+nap_sensitivity %>%
+  kable(format = "html", caption = "Sleep-loss slope with and without evening-nap nights") %>%
+  kable_styling(full_width = FALSE, position = "center")
+```

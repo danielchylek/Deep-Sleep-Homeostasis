@@ -1,0 +1,612 @@
+---
+title: "DeepSleepHomeostasis - final LMMs (nlme) - GW only"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages and paths
+```{r, results='hide', message=FALSE}
+library(nlme)
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(plotly)
+library(htmlwidgets)
+
+data_dir   <- "C:/Users/danie/Downloads/SleepData"
+output_dir <- file.path(data_dir, "GW_Only", "R_Analysis", "Final_Models")
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Load and prepare data
+```{r, message=FALSE}
+actlumus_data            <- read_csv(file.path(data_dir, "Actlumus.csv"))
+GW_data                  <- read_csv(file.path(data_dir, "GW.csv"))
+preprocessed_data        <- read_csv(file.path(data_dir, "Preprocessed.csv"))
+survey_data              <- read_csv(file.path(data_dir, "Survey.csv"))
+deep_sleep_first_2_hours <- read_csv(file.path(data_dir, "GW_deep_sleep_2_hours_finalcopy.csv"))
+
+date_formats <- c("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d")
+safe_date_convert <- function(date_col) {
+  result <- tryCatch({
+    as.Date(date_col)
+  }, error = function(e) {
+    for (format in date_formats) {
+      result <- tryCatch({
+        as.Date(date_col, format = format)
+      }, error = function(e) {
+        NULL
+      })
+      if (!is.null(result) && !all(is.na(result))) {
+        return(result)
+      }
+    }
+    return(date_col)
+  })
+  return(result)
+}
+
+actlumus_data            <- actlumus_data %>% mutate(`Date of Sleep` = safe_date_convert(`Date of Sleep`))
+GW_data                  <- GW_data %>% mutate(`Date of Sleep` = safe_date_convert(`Date of Sleep`))
+preprocessed_data        <- preprocessed_data %>% mutate(`Date of Sleep` = safe_date_convert(`Date of Sleep`))
+survey_data              <- survey_data %>% mutate(`Date of Sleep` = safe_date_convert(`Date of Sleep`))
+deep_sleep_first_2_hours <- deep_sleep_first_2_hours %>% mutate(`Date of Sleep` = safe_date_convert(`Date of Sleep`))
+
+cohorts <- list(
+  list(start = "2024-03-23", end = "2024-04-07", participants = 1:7),
+  list(start = "2024-05-04", end = "2024-05-19", participants = 8:27),
+  list(start = "2024-05-25", end = "2024-06-09", participants = 28:40),
+  list(start = "2024-06-01", end = "2024-06-16", participants = 44:55)
+)
+
+all_dates_by_participant <- tibble()
+for (cohort in cohorts) {
+  for (p in cohort$participants) {
+    all_dates_by_participant <- bind_rows(
+      all_dates_by_participant,
+      tibble(Participant = p,
+             `Date of Sleep` = seq(as.Date(cohort$start), as.Date(cohort$end), by = "day"))
+    )
+  }
+}
+
+data_actlumus <- actlumus_data %>%
+  select(Participant, `Date of Sleep`, `TST (Without Naps)`, `TST (With Naps)`) %>%
+  mutate(across(`TST (Without Naps)`:`TST (With Naps)`, ~ as.numeric(hms::as_hms(.)) / 3600)) %>%
+  rename(`Actlumus (No Naps)` = `TST (Without Naps)`, `Actlumus (With Naps)` = `TST (With Naps)`)
+
+data_GW <- GW_data %>%
+  select(Participant, `Date of Sleep`, `TST (Seconds)`, `Deep Sleep time (Stage 5) (Seconds)`) %>%
+  mutate(`GW (Total Sleep)` = `TST (Seconds)` / 3600, `GW (Deep Sleep)` = `Deep Sleep time (Stage 5) (Seconds)` / 3600) %>%
+  select(-`TST (Seconds)`, -`Deep Sleep time (Stage 5) (Seconds)`)
+
+data_preprocessed <- preprocessed_data %>%
+  select(Participant, `Date of Sleep`, `Total Sleep Time`) %>%
+  mutate(Preprocessed = as.numeric(hms::as_hms(`Total Sleep Time`)) / 3600) %>%
+  select(-`Total Sleep Time`)
+
+data_survey <- survey_data %>%
+  select(Participant, `Date of Sleep`, TST) %>%
+  mutate(Survey = as.numeric(hms::as_hms(TST)) / 3600) %>%
+  select(-TST)
+
+data_ds2h <- deep_sleep_first_2_hours %>%
+  select(Participant, `Date of Sleep`, `Deep Sleep in First 2 Hours (Seconds)`) %>%
+  mutate(`Deep Sleep in First 2 Hours` = `Deep Sleep in First 2 Hours (Seconds)` / 3600) %>%
+  select(-`Deep Sleep in First 2 Hours (Seconds)`)
+
+one_row_per_night <- function(df, source_name) {
+  repeats <- df %>% count(Participant, `Date of Sleep`) %>% filter(n > 1)
+  if (nrow(repeats) > 0) {
+    cat(source_name, ":", nrow(repeats), "participant-night(s) appear more than once - averaging them\n")
+    print(repeats, n = Inf)
+  }
+  df %>%
+    group_by(Participant, `Date of Sleep`) %>%
+    summarise(across(everything(), ~ if (all(is.na(.x))) NA_real_ else mean(.x, na.rm = TRUE)),
+              .groups = "drop")
+}
+
+data_actlumus     <- one_row_per_night(data_actlumus, "Actlumus")
+data_GW           <- one_row_per_night(data_GW, "GW")
+data_preprocessed <- one_row_per_night(data_preprocessed, "Preprocessed")
+data_survey       <- one_row_per_night(data_survey, "Survey")
+data_ds2h         <- one_row_per_night(data_ds2h, "Deep sleep first 2 h")
+
+merged_data <- all_dates_by_participant %>%
+  left_join(data_actlumus,     by = c("Participant", "Date of Sleep")) %>%
+  left_join(data_GW,           by = c("Participant", "Date of Sleep")) %>%
+  left_join(data_preprocessed, by = c("Participant", "Date of Sleep")) %>%
+  left_join(data_survey,       by = c("Participant", "Date of Sleep")) %>%
+  left_join(data_ds2h,         by = c("Participant", "Date of Sleep")) %>%
+  arrange(Participant, `Date of Sleep`)
+
+stopifnot(!any(duplicated(merged_data[c("Participant", "Date of Sleep")])))
+
+write.csv(merged_data, file.path(output_dir, "checkpoint_r_9_merged.csv"), row.names = FALSE, na = "")
+cat("Merged data:", nrow(merged_data), "rows,", ncol(merged_data), "columns\n")
+```
+
+# Repeated nights in the raw files (to investigate)
+```{r}
+show_repeats <- function(raw, name) {
+  repeats <- raw %>%
+    group_by(Participant, `Date of Sleep`) %>%
+    filter(n() > 1) %>%
+    ungroup() %>%
+    arrange(Participant, `Date of Sleep`)
+  if (nrow(repeats) == 0) return(invisible(NULL))
+
+  cat("\n====", name, ":", nrow(repeats), "rows ====\n")
+  print(repeats, n = Inf, width = Inf)
+
+  repeats %>%
+    distinct(Participant, `Date of Sleep`) %>%
+    mutate(
+      night_before_in_file = map2_lgl(Participant, `Date of Sleep`,
+                                      ~ any(raw$Participant == .x & raw$`Date of Sleep` == .y - 1, na.rm = TRUE)),
+      night_after_in_file  = map2_lgl(Participant, `Date of Sleep`,
+                                      ~ any(raw$Participant == .x & raw$`Date of Sleep` == .y + 1, na.rm = TRUE))
+    ) %>%
+    print()
+
+  file_name <- paste0("repeated_nights_", gsub("[^A-Za-z0-9]+", "_", name), ".csv")
+  write.csv(repeats, file.path(output_dir, file_name), row.names = FALSE, na = "")
+}
+
+show_repeats(actlumus_data, "Actlumus")
+show_repeats(GW_data, "GW")
+show_repeats(preprocessed_data, "Preprocessed")
+show_repeats(survey_data, "Survey")
+show_repeats(deep_sleep_first_2_hours, "Deep sleep first 2 h")
+```
+
+# Model data
+```{r}
+sleep_loss_data <- merged_data %>%
+  group_by(Participant) %>%
+  mutate(
+    AverageTST = rowMeans(select(cur_data(), `GW (Total Sleep)`), na.rm = TRUE),
+    MedianTST = median(AverageTST, na.rm = TRUE),
+    SleepLoss = MedianTST - AverageTST
+  )
+
+lmm_data <- sleep_loss_data %>%
+  mutate(
+    NextDeepSleep2h = lead(`Deep Sleep in First 2 Hours`),
+    DeepSleepChangeMins = (NextDeepSleep2h - median(`Deep Sleep in First 2 Hours`, na.rm = TRUE)) * 60
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins))
+
+lmm_data_current <- sleep_loss_data %>%
+  mutate(
+    DeepSleepChangeMins_Current = (lead(`Deep Sleep in First 2 Hours`) - `Deep Sleep in First 2 Hours`) * 60
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins_Current)) %>%
+  group_by(Participant) %>%
+  mutate(Night = as.integer(`Date of Sleep` - min(`Date of Sleep`))) %>%
+  ungroup()
+
+cat("Median approach:", nrow(lmm_data), "nights from", n_distinct(lmm_data$Participant), "participants\n")
+cat("Current approach:", nrow(lmm_data_current), "nights from", n_distinct(lmm_data_current$Participant), "participants\n")
+```
+
+# Helper: report a fitted model
+```{r}
+format_p_exact <- function(p) ifelse(is.na(p), NA_character_, formatC(p, digits = 3, format = "g"))
+format_p_threshold <- function(p) {
+  case_when(is.na(p)  ~ NA_character_,
+            p < 0.001 ~ "p < 0.001",
+            p < 0.01  ~ "p < 0.01",
+            p < 0.05  ~ "p < 0.05",
+            TRUE      ~ "n.s. (p >= 0.05)")
+}
+
+fixed_effects_table <- function(model) {
+  tt <- summary(model)$tTable
+  ci <- intervals(model, which = "fixed")$fixed
+  tibble(Term         = rownames(tt),
+         Estimate     = tt[, "Value"],
+         SE           = tt[, "Std.Error"],
+         DF           = tt[, "DF"],
+         t_value      = tt[, "t-value"],
+         CI_95_lower  = ci[rownames(tt), "lower"],
+         CI_95_upper  = ci[rownames(tt), "upper"],
+         p_value      = tt[, "p-value"],
+         p_exact      = format_p_exact(tt[, "p-value"]),
+         p_threshold  = format_p_threshold(tt[, "p-value"]),
+         Significance = as.character(cut(tt[, "p-value"],
+                                         breaks = c(-Inf, 0.001, 0.01, 0.05, 0.1, Inf),
+                                         labels = c("***", "**", "*", ".", " "))))
+}
+
+model_counts_text <- function(model) {
+  paste0(nobs(model), " nights from ", length(unique(getGroups(model))), " participants")
+}
+
+report_model <- function(model, model_name, caption) {
+  if (is.null(model)) {
+    cat(model_name, "could not be fitted.\n")
+    return(invisible(NULL))
+  }
+
+  fixed <- fixed_effects_table(model)
+
+  print(summary(model))
+  cat("\nAIC:", AIC(model), "\nBIC:", BIC(model), "\nLog-Likelihood:", logLik(model), "\n")
+  cat("Nights used:", model_counts_text(model), "\n")
+
+  summary_path <- file.path(output_dir, paste0("r_", model_name, "_summary.txt"))
+  sink(summary_path)
+  print(summary(model))
+  cat("\nNights used:", model_counts_text(model), "\n\n")
+  cat("Fixed effects with 95% confidence intervals and exact p-values:\n")
+  write.table(mutate(as.data.frame(fixed), across(where(is.numeric), ~ signif(.x, 4))),
+              sep = "\t", quote = FALSE, row.names = FALSE)
+  sink()
+  cat("Summary saved to", summary_path, "\n")
+
+  fixed %>%
+    select(-p_value) %>%
+    kable(digits = 4, format = "html", caption = paste0(caption, " - ", model_counts_text(model))) %>%
+    kable_styling(full_width = FALSE, position = "center")
+}
+```
+
+# Model 1S: median approach, random slope only
+```{r}
+model1_s_nlme <- tryCatch({
+  lme(DeepSleepChangeMins ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      data = lmm_data,
+      method = "ML")
+}, warning = function(w) {
+  cat("Convergence Warning for model1_s_nlme:", w$message, "\n")
+  lme(DeepSleepChangeMins ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      data = lmm_data,
+      method = "ML")
+}, error = function(e) {
+  cat("Error in model1_s_nlme:", e$message, "\n")
+  NULL
+})
+
+report_model(model1_s_nlme, "model1_s_nlme", "Fixed Effects Table (Model 1S: Median, Random Slope Only)")
+```
+
+# Model 3S: current approach, random slope only (no AR(1))
+```{r}
+model3_s_nlme <- tryCatch({
+  lme(DeepSleepChangeMins_Current ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      data = lmm_data_current,
+      method = "ML")
+}, warning = function(w) {
+  cat("Convergence Warning for model3_s_nlme:", w$message, "\n")
+  lme(DeepSleepChangeMins_Current ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      data = lmm_data_current,
+      method = "ML")
+}, error = function(e) {
+  cat("Error in model3_s_nlme:", e$message, "\n")
+  NULL
+})
+
+report_model(model3_s_nlme, "model3_s_nlme",
+             "Fixed Effects Table (Model 3S: Current, Random Slope Only)")
+```
+
+# AR(1) Model 3: current approach, random slope only, date-based AR(1)
+```{r}
+model_ar1_current_s_nlme <- tryCatch({
+  lme(DeepSleepChangeMins_Current ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      correlation = corAR1(form = ~ Night | Participant),
+      data = lmm_data_current,
+      method = "ML")
+}, warning = function(w) {
+  cat("Convergence Warning for model_ar1_current_s_nlme:", w$message, "\n")
+  lme(DeepSleepChangeMins_Current ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      correlation = corAR1(form = ~ Night | Participant),
+      data = lmm_data_current,
+      method = "ML")
+}, error = function(e) {
+  cat("Error in model_ar1_current_s_nlme:", e$message, "\n")
+  NULL
+})
+
+report_model(model_ar1_current_s_nlme, "model_ar1_current_s_nlme",
+             "Fixed Effects Table (AR(1) Model 3: Current, Random Slope Only, date-based AR(1))")
+```
+
+# Does AR(1) improve the current-approach model?
+```{r}
+if (!is.null(model3_s_nlme) && !is.null(model_ar1_current_s_nlme)) {
+  ar1_comparison <- anova(model3_s_nlme, model_ar1_current_s_nlme)
+  print(ar1_comparison)
+
+  cat("\nEstimated AR(1) correlation between consecutive nights (phi):",
+      round(coef(model_ar1_current_s_nlme$modelStruct$corStruct, unconstrained = FALSE), 3), "\n")
+
+  comparison_table <- as.data.frame(ar1_comparison) %>%
+    mutate(Model = c("Model 3S (no AR(1))", "AR(1) Model 3 (date-based AR(1))"),
+           p_exact = format_p_exact(`p-value`),
+           p_threshold = format_p_threshold(`p-value`)) %>%
+    select(-any_of("call"))
+  write.csv(comparison_table, file.path(output_dir, "lrt_model3s_vs_ar1_model3.csv"), row.names = FALSE)
+
+  comparison_table %>%
+    kable(digits = 4, format = "html",
+          caption = "Likelihood Ratio Test: Model 3S vs. AR(1) Model 3 (Current Approach)") %>%
+    kable_styling(full_width = FALSE, position = "center")
+}
+```
+
+# Participant-specific fits (interactive HTML)
+```{r}
+plot_participant_fits <- function(model, data, y_var, model_name, subtitle, y_label) {
+  if (is.null(model)) return(invisible(NULL))
+
+  fixed_effects <- fixef(model)
+
+  random_slopes <- ranef(model) %>%
+    rownames_to_column("Participant") %>%
+    rename(ran_slope = SleepLoss)
+
+  plot_data <- data %>%
+    mutate(Participant = as.character(Participant)) %>%
+    left_join(random_slopes, by = "Participant") %>%
+    mutate(observed = .data[[y_var]],
+           predicted = fixed_effects[1] + (fixed_effects[2] + ran_slope) * SleepLoss)
+
+  participants <- unique(plot_data$Participant)
+  participants <- participants[order(as.numeric(participants))]
+  colors <- setNames(scales::hue_pal()(length(participants)), participants)
+
+  slope <- fixed_effects_table(model) %>% filter(Term == "SleepLoss")
+  subtitle <- paste0(subtitle, "<br>", model_counts_text(model),
+                     " | slope ", round(slope$Estimate, 2), " min per h of sleep loss (95% CI ",
+                     round(slope$CI_95_lower, 2), " to ", round(slope$CI_95_upper, 2), "), p = ",
+                     slope$p_exact, " (", slope$p_threshold, ")")
+
+  p <- plot_ly()
+
+  line_x <- seq(min(plot_data$SleepLoss), max(plot_data$SleepLoss), length.out = 100)
+  p <- p %>% add_trace(
+    x = line_x, y = fixed_effects[1] + fixed_effects[2] * line_x,
+    type = "scatter", mode = "lines",
+    line = list(color = "black", dash = "dash", width = 3),
+    name = "Population Average", legendgroup = "population",
+    hoverinfo = "text",
+    text = paste0("Population Average<br>Intercept: ", round(fixed_effects[1], 2),
+                  "<br>Slope: ", round(fixed_effects[2], 2))
+  )
+
+  for (participant in participants) {
+    part_data <- plot_data %>% filter(Participant == participant) %>% arrange(SleepLoss)
+    part_slope <- fixed_effects[2] + unique(part_data$ran_slope)
+
+    p <- p %>%
+      add_trace(
+        x = part_data$SleepLoss, y = part_data$observed,
+        type = "scatter", mode = "markers",
+        marker = list(size = 8, color = colors[[participant]], opacity = 0.75),
+        name = paste("Participant", participant), legendgroup = participant,
+        hoverinfo = "text",
+        text = paste0("Participant ", participant,
+                      "<br>Date: ", part_data$`Date of Sleep`,
+                      "<br>Sleep Loss: ", round(part_data$SleepLoss, 2), " hrs",
+                      "<br>Deep Sleep Change: ", round(part_data$observed, 2), " mins")
+      ) %>%
+      add_trace(
+        x = part_data$SleepLoss, y = part_data$predicted,
+        type = "scatter", mode = "lines",
+        line = list(width = 2, color = colors[[participant]]),
+        name = paste("Fit -", participant), legendgroup = participant, showlegend = FALSE,
+        hoverinfo = "text",
+        text = paste0("Participant ", participant, " (fitted line)",
+                      "<br>Intercept: ", round(fixed_effects[1], 2),
+                      "<br>Slope: ", round(part_slope, 2))
+      )
+  }
+
+  p <- p %>% layout(
+    title = list(text = paste0("Participant-Specific Model Fits (", model_name, ")<br><sup>", subtitle, "</sup>"),
+                 font = list(size = 16)),
+    xaxis = list(title = "Sleep Loss (hrs)", zeroline = TRUE, zerolinecolor = "#CCCCCC"),
+    yaxis = list(title = y_label, zeroline = TRUE, zerolinecolor = "#CCCCCC"),
+    legend = list(itemclick = "toggle", itemdoubleclick = "toggleothers", groupclick = "togglegroup"),
+    hovermode = "closest",
+    margin = list(t = 120)
+  )
+
+  html_path <- file.path(output_dir, paste0(model_name, "_interactive_participant_plot.html"))
+  saveWidget(p, file = html_path, selfcontained = TRUE)
+  cat("Interactive plot saved to", html_path, "\n")
+  p
+}
+
+plot_participant_fits(model1_s_nlme, lmm_data, "DeepSleepChangeMins", "model1_s_nlme",
+                      "Median approach - Random Slope Only",
+                      "Deep Sleep in First 2 h: Next Night - Median (mins)")
+
+plot_participant_fits(model3_s_nlme, lmm_data_current, "DeepSleepChangeMins_Current",
+                      "model3_s_nlme",
+                      "Current approach - Random Slope Only",
+                      "Deep Sleep in First 2 h: Next Night - Current Night (mins)")
+
+plot_participant_fits(model_ar1_current_s_nlme, lmm_data_current, "DeepSleepChangeMins_Current",
+                      "model_ar1_current_s_nlme",
+                      "Current approach - Random Slope Only + date-based AR(1)",
+                      "Deep Sleep in First 2 h: Next Night - Current Night (mins)")
+```
+
+# Extreme nights: counts, sensitivity refits and nights per bin
+```{r}
+extreme_threshold <- 3
+
+night_info <- function(d, model_label) {
+  d %>%
+    select(Participant, `Date of Sleep`, AverageTST, MedianTST, SleepLoss) %>%
+    mutate(model = model_label)
+}
+
+extreme_nights <- bind_rows(
+  night_info(lmm_data, "Model 1S"),
+  night_info(lmm_data_current, "AR(1) Model 3")
+) %>%
+  filter(abs(SleepLoss) > extreme_threshold) %>%
+  group_by(Participant, `Date of Sleep`, AverageTST, MedianTST, SleepLoss) %>%
+  summarise(In_Model_1S = "Model 1S" %in% model,
+            In_AR1_Model_3 = "AR(1) Model 3" %in% model,
+            .groups = "drop") %>%
+  mutate(Direction = if_else(SleepLoss > 0, "Shorter than median", "Longer than median")) %>%
+  transmute(Participant,
+            Date = `Date of Sleep`,
+            TST_hrs = round(AverageTST, 2),
+            Median_TST_hrs = round(MedianTST, 2),
+            Hours_From_Median = round(abs(SleepLoss), 2),
+            Direction,
+            In_Model_1S,
+            In_AR1_Model_3) %>%
+  arrange(desc(Hours_From_Median))
+
+write.csv(extreme_nights, file.path(output_dir, "extreme_nights_over_3h.csv"), row.names = FALSE)
+
+extreme_nights %>%
+  kable(format = "html",
+        caption = paste0("Nights more than ", extreme_threshold, " h from the participant's median TST")) %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+count_extremes <- function(d, model_label) {
+  tibble(
+    Model = model_label,
+    Total_Nights = nrow(d),
+    Extreme_Shorter = sum(d$SleepLoss > extreme_threshold),
+    Extreme_Longer = sum(d$SleepLoss < -extreme_threshold),
+    Extreme_Total = sum(abs(d$SleepLoss) > extreme_threshold),
+    Participants_With_Extremes = n_distinct(d$Participant[abs(d$SleepLoss) > extreme_threshold])
+  )
+}
+
+extreme_counts <- bind_rows(
+  count_extremes(lmm_data, "Model 1S (median)"),
+  count_extremes(lmm_data_current, "AR(1) Model 3 (current)")
+)
+
+write.csv(extreme_counts, file.path(output_dir, "extreme_nights_counts.csv"), row.names = FALSE)
+
+extreme_counts %>%
+  kable(format = "html", caption = "Extreme nights (> 3 h from median) used by each model") %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+slope_row <- function(model, label, data_used) {
+  fe <- fixed_effects_table(model) %>% filter(Term == "SleepLoss")
+  tibble(Model = label,
+         Nights = nrow(data_used),
+         SleepLoss_Slope = round(fe$Estimate, 3),
+         SE = round(fe$SE, 3),
+         CI_95_lower = round(fe$CI_95_lower, 3),
+         CI_95_upper = round(fe$CI_95_upper, 3),
+         p_value = signif(fe$p_value, 3),
+         p_threshold = fe$p_threshold)
+}
+
+lmm_data_trimmed         <- lmm_data %>% filter(abs(SleepLoss) <= extreme_threshold)
+lmm_data_current_trimmed <- lmm_data_current %>% filter(abs(SleepLoss) <= extreme_threshold)
+
+model1_s_trimmed  <- update(model1_s_nlme, data = lmm_data_trimmed)
+model_ar1_trimmed <- update(model_ar1_current_s_nlme, data = lmm_data_current_trimmed)
+
+slope_sensitivity <- bind_rows(
+  slope_row(model1_s_nlme,            "Model 1S - all nights",                  lmm_data),
+  slope_row(model1_s_trimmed,         "Model 1S - without extreme nights",      lmm_data_trimmed),
+  slope_row(model_ar1_current_s_nlme, "AR(1) Model 3 - all nights",             lmm_data_current),
+  slope_row(model_ar1_trimmed,        "AR(1) Model 3 - without extreme nights", lmm_data_current_trimmed)
+)
+
+write.csv(slope_sensitivity, file.path(output_dir, "slope_sensitivity_extreme_nights.csv"), row.names = FALSE)
+
+slope_sensitivity %>%
+  kable(format = "html",
+        caption = "SleepLoss slope with and without nights > 3 h from the median") %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+GRAPH_BINS  <- c("- >3", "- 1-3", "- 1-1", "1-3", ">3")
+BIN_MEANING <- c("> 3 h longer than median", "1-3 h longer", "Within 1 h of median",
+                 "1-3 h shorter", "> 3 h shorter than median")
+
+graph_bin <- function(sleep_loss) {
+  case_when(sleep_loss < -3  ~ "- >3",
+            sleep_loss <= -1 ~ "- 1-3",
+            sleep_loss <= 1  ~ "- 1-1",
+            sleep_loss <= 3  ~ "1-3",
+            TRUE             ~ ">3")
+}
+
+nights_per_bin <- function(d, y_var, model_label) {
+  d %>%
+    filter(!is.na(SleepLoss), !is.na(.data[[y_var]])) %>%
+    mutate(Bin = factor(graph_bin(SleepLoss), levels = GRAPH_BINS),
+           sq_dev = (SleepLoss - mean(SleepLoss))^2) %>%
+    group_by(Bin, .drop = FALSE) %>%
+    summarise(Nights = n(),
+              Participants = n_distinct(Participant),
+              Mean_Sleep_Loss_hrs = round(mean(SleepLoss), 2),
+              Mean_Deep_Sleep_Change_mins = round(mean(.data[[y_var]]), 2),
+              sq_dev = sum(sq_dev),
+              .groups = "drop") %>%
+    mutate(Model = model_label,
+           Meaning = BIN_MEANING[match(as.character(Bin), GRAPH_BINS)],
+           Pct_of_Nights = round(100 * Nights / sum(Nights), 1),
+           Leverage_Share_pct = round(100 * sq_dev / sum(sq_dev), 1)) %>%
+    select(Model, Bin, Meaning, Nights, Pct_of_Nights, Participants,
+           Mean_Sleep_Loss_hrs, Mean_Deep_Sleep_Change_mins, Leverage_Share_pct)
+}
+
+bins_model1s <- nights_per_bin(lmm_data, "DeepSleepChangeMins", "Model 1S (median)")
+bins_ar1     <- nights_per_bin(lmm_data_current, "DeepSleepChangeMins_Current", "AR(1) Model 3 (current)")
+write.csv(bind_rows(bins_model1s, bins_ar1), file.path(output_dir, "nights_per_sleep_loss_bin.csv"), row.names = FALSE)
+
+bins_model1s %>% select(-Model) %>%
+  kable(format = "html", caption = "Nights per sleep-loss bin - Model 1S (median approach)") %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+bins_ar1 %>% select(-Model) %>%
+  kable(format = "html", caption = "Nights per sleep-loss bin - AR(1) Model 3 (current approach)") %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+# Nights used by each model
+```{r}
+model_objects <- c("Model 1S (median approach)"                          = "model1_s_nlme",
+                   "Model 3S (current approach, no AR(1))"               = "model3_s_nlme",
+                   "AR(1) Model 3 (current approach)"                    = "model_ar1_current_s_nlme",
+                   "Model 1S without nights > 3 h from the median"       = "model1_s_trimmed",
+                   "AR(1) Model 3 without nights > 3 h from the median"  = "model_ar1_trimmed")
+
+model_night_counts <- map_dfr(names(model_objects), function(label) {
+  model <- get0(model_objects[[label]], ifnotfound = NULL)
+  if (is.null(model)) return(NULL)
+  tibble(Model = label, Nights = nobs(model), Participants = length(unique(getGroups(model))))
+})
+write.csv(model_night_counts, file.path(output_dir, "model_night_counts_r.csv"), row.names = FALSE)
+
+model_night_counts %>%
+  kable(format = "html", caption = "Nights used by each model") %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
+
+# Software versions
+```{r}
+cat(R.version.string, "\n")
+for (pkg in c("nlme", "tidyverse", "dplyr", "knitr", "kableExtra", "plotly", "htmlwidgets")) {
+  cat(pkg, as.character(packageVersion(pkg)), "\n")
+}
+```

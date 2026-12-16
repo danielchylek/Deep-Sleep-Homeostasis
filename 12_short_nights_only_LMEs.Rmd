@@ -1,0 +1,133 @@
+---
+title: "Both LMEs refitted on short nights only"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages, data and settings
+```{r, message=FALSE}
+library(nlme)
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+
+data_dir <- "C:/Users/danie/Downloads/SleepData"
+output_dir <- file.path(data_dir, "R_Analysis", "Final_Models")
+
+SHORT_FROM_HOURS <- c(0, 0.5, 1)
+
+merged_data <- read_csv(file.path(output_dir, "checkpoint_r_9_merged.csv"),
+                        col_types = cols(.default = col_double(), `Date of Sleep` = col_date()))
+```
+
+# Model data (same steps as the "Model data" chunk of the main R file)
+```{r}
+model_data <- function(merged) {
+  sleep_loss_data <- merged %>%
+    group_by(Participant) %>%
+    mutate(
+      AverageTST = rowMeans(select(cur_data(), `Actlumus (No Naps)`, `GW (Total Sleep)`, Preprocessed, Survey), na.rm = TRUE),
+      MedianTST = median(AverageTST, na.rm = TRUE),
+      SleepLoss = MedianTST - AverageTST
+    )
+
+  lmm_data <- sleep_loss_data %>%
+    mutate(
+      NextDeepSleep2h = lead(`Deep Sleep in First 2 Hours`),
+      DeepSleepChangeMins = (NextDeepSleep2h - median(`Deep Sleep in First 2 Hours`, na.rm = TRUE)) * 60
+    ) %>%
+    ungroup() %>%
+    filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins))
+
+  lmm_data_current <- sleep_loss_data %>%
+    mutate(
+      DeepSleepChangeMins_Current = (lead(`Deep Sleep in First 2 Hours`) - `Deep Sleep in First 2 Hours`) * 60
+    ) %>%
+    ungroup() %>%
+    filter(!is.na(SleepLoss), !is.na(DeepSleepChangeMins_Current)) %>%
+    group_by(Participant) %>%
+    mutate(Night = as.integer(`Date of Sleep` - min(`Date of Sleep`))) %>%
+    ungroup()
+
+  list(median = lmm_data, current = lmm_data_current)
+}
+
+d <- model_data(merged_data)
+```
+
+# Models and result rows
+```{r}
+fit_model1s <- function(data) {
+  lme(DeepSleepChangeMins ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      data = data,
+      method = "ML")
+}
+fit_ar1 <- function(data) {
+  lme(DeepSleepChangeMins_Current ~ SleepLoss,
+      random = ~ 0 + SleepLoss | Participant,
+      correlation = corAR1(form = ~ Night | Participant),
+      data = data,
+      method = "ML")
+}
+safe_fit <- function(fit, data, what) {
+  tryCatch(fit(data), error = function(e) { cat(what, "could not be fitted:", conditionMessage(e), "\n"); NULL })
+}
+
+slope_row <- function(model, data, model_label, subset_label) {
+  row <- tibble(Model = model_label,
+                Nights_used = subset_label,
+                Sleep_loss_range_h = sprintf("%.2f to %.2f", min(data$SleepLoss), max(data$SleepLoss)),
+                Nights = nrow(data),
+                Participants = n_distinct(data$Participant))
+  if (is.null(model)) return(mutate(row, Note = "could not be fitted"))
+  tt <- summary(model)$tTable["SleepLoss", ]
+  ci <- tryCatch(intervals(model, which = "fixed")$fixed["SleepLoss", ],
+                 error = function(e) c(lower = NA_real_, est. = NA_real_, upper = NA_real_))
+  p <- tt[["p-value"]]
+  mutate(row,
+         Nights = nobs(model),
+         Participants = length(unique(getGroups(model))),
+         Slope = round(tt[["Value"]], 3),
+         SE = round(tt[["Std.Error"]], 3),
+         CI_95_lower = round(ci[["lower"]], 3),
+         CI_95_upper = round(ci[["upper"]], 3),
+         p_exact = formatC(p, digits = 3, format = "g"),
+         p_threshold = case_when(p < 0.001 ~ "p < 0.001", p < 0.01 ~ "p < 0.01", p < 0.05 ~ "p < 0.05",
+                                 TRUE ~ "n.s. (p >= 0.05)"))
+}
+
+subset_label <- function(h) {
+  if (is.na(h)) return("All nights (original model)")
+  if (h == 0) return("Sleep loss >= 0 (at or below median TST)")
+  sprintf("Sleep loss >= %g min (at least %g min below median TST)", h * 60, h * 60)
+}
+
+rows <- list()
+for (h in c(NA, SHORT_FROM_HOURS)) {
+  data_median  <- if (is.na(h)) d$median  else filter(d$median,  SleepLoss >= h)
+  data_current <- if (is.na(h)) d$current else filter(d$current, SleepLoss >= h)
+  label <- subset_label(h)
+  rows[[length(rows) + 1]] <- slope_row(safe_fit(fit_model1s, data_median, paste("Model 1S,", label)),
+                                        data_median, "Median-referenced (Model 1S)", label)
+  rows[[length(rows) + 1]] <- slope_row(safe_fit(fit_ar1, data_current, paste("AR(1) Model 3,", label)),
+                                        data_current, "Night-to-night change (AR(1) Model 3)", label)
+}
+
+short_night_models <- bind_rows(rows) %>%
+  mutate(Model = factor(Model, levels = c("Median-referenced (Model 1S)", "Night-to-night change (AR(1) Model 3)"))) %>%
+  arrange(Model)
+
+write.csv(short_night_models, file.path(output_dir, "short_night_models.csv"), row.names = FALSE)
+cat("Saved to", file.path(output_dir, "short_night_models.csv"), "\n")
+```
+
+# Results
+```{r}
+short_night_models %>%
+  kable(format = "html", caption = "Both LMEs on all nights and on short nights only") %>%
+  kable_styling(full_width = FALSE, position = "center")
+```
